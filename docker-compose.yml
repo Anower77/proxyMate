@@ -1,0 +1,106 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: proxymate-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-proxymate}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-proxymate_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-proxymate}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - proxymate_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-proxymate} -d ${POSTGRES_DB:-proxymate}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: proxymate-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - proxymate_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      network: host
+    container_name: proxymate-backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-proxymate}:${POSTGRES_PASSWORD:-proxymate_dev_password}@postgres:5432/${POSTGRES_DB:-proxymate}
+      DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:-proxymate}:${POSTGRES_PASSWORD:-proxymate_dev_password}@postgres:5432/${POSTGRES_DB:-proxymate}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: >
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      network: host
+    container_name: proxymate-worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-proxymate}:${POSTGRES_PASSWORD:-proxymate_dev_password}@postgres:5432/${POSTGRES_DB:-proxymate}
+      DATABASE_SYNC_URL: postgresql+psycopg://${POSTGRES_USER:-proxymate}:${POSTGRES_PASSWORD:-proxymate_dev_password}@postgres:5432/${POSTGRES_DB:-proxymate}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+    volumes:
+      - ./backend:/app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    command: celery -A app.workers.celery_app worker --loglevel=info
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      network: host
+    container_name: proxymate-frontend
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000/api/v1}
+      NEXT_PUBLIC_WS_URL: ${NEXT_PUBLIC_WS_URL:-ws://localhost:8000/api/v1}
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+      - /app/.next
+    depends_on:
+      - backend
+
+volumes:
+  proxymate_pgdata:
+  proxymate_redisdata:
